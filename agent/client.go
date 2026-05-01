@@ -90,6 +90,18 @@ func getToken() (string, error) {
 	return strings.TrimSpace(string(tokenBytes)), nil
 }
 
+// shouldSkipTLSVerify returns whether TLS certificate verification should be skipped.
+// Controlled by the BESZEL_TLS_SKIP_VERIFY environment variable.
+// Defaults to true for backward compatibility with existing deployments.
+// Set to "false" to enable proper TLS certificate chain verification.
+func (client *WebSocketClient) shouldSkipTLSVerify() bool {
+	val, exists := utils.GetEnv("BESZEL_TLS_SKIP_VERIFY")
+	if !exists {
+		return true // default: skip (backward compatible)
+	}
+	return val != "false"
+}
+
 // getOptions returns the WebSocket client options, creating them if necessary.
 // It configures the connection URL, TLS settings, and authentication headers.
 func (client *WebSocketClient) getOptions() *gws.ClientOption {
@@ -112,7 +124,7 @@ func (client *WebSocketClient) getOptions() *gws.ClientOption {
 
 	client.options = &gws.ClientOption{
 		Addr:      client.hubURL.String(),
-		TlsConfig: &tls.Config{InsecureSkipVerify: true},
+		TlsConfig: &tls.Config{InsecureSkipVerify: client.shouldSkipTLSVerify()},
 		RequestHeader: http.Header{
 			"User-Agent": []string{getUserAgent()},
 			"X-Token":    []string{client.token},
