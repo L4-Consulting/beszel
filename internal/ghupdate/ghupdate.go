@@ -4,7 +4,10 @@
 package ghupdate
 
 import (
+	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -146,6 +149,22 @@ func (p *updater) update() (updated bool, err error) {
 		return false, err
 	}
 
+	// Verify downloaded asset SHA256 checksum if checksums file is available
+	checksumsAsset := latest.findAssetBySuffix("checksums.txt")
+	if checksumsAsset != nil {
+		checksumsPath := filepath.Join(releaseDir, "checksums.txt")
+		if err := downloadFile(p.config.Context, p.config.HttpClient, checksumsAsset.DownloadUrl, checksumsPath, p.config.UseMirror); err != nil {
+			ColorPrint(ColorYellow, "Warning: could not download checksums file, skipping verification.")
+		} else {
+			if err := verifySHA256Checksum(assetPath, asset.Name, checksumsPath); err != nil {
+				return false, fmt.Errorf("SHA256 checksum verification failed: %w", err)
+			}
+			ColorPrint(ColorGreen, "SHA256 checksum verified successfully.")
+		}
+	} else {
+		ColorPrint(ColorYellow, "Warning: no checksums file found in release, skipping verification.")
+	}
+
 	ColorPrintf(ColorYellow, "Extracting %s...", asset.Name)
 
 	extractDir := filepath.Join(releaseDir, "extracted_"+asset.Name)
@@ -216,6 +235,57 @@ func (p *updater) update() (updated bool, err error) {
 	}
 
 	return true, nil
+}
+
+// verifySHA256Checksum computes the SHA256 hash of the downloaded file and
+// compares it against the expected hash from the checksums file.
+// The checksums file is expected to have lines in the format:
+//   <sha256hash>  <filename>
+func verifySHA256Checksum(assetPath, assetName, checksumsPath string) error {
+	checksumsFile, err := os.Open(checksumsPath)
+	if err != nil {
+		return fmt.Errorf("could not open checksums file: %w", err)
+	}
+	defer checksumsFile.Close()
+
+	// Compute the SHA256 hash of the downloaded asset
+	hash := sha256.New()
+	f, err := os.Open(assetPath)
+	if err != nil {
+		return fmt.Errorf("could not open downloaded asset: %w", err)
+	}
+	defer f.Close()
+
+	if _, err := io.Copy(hash, f); err != nil {
+		return fmt.Errorf("could not hash downloaded asset: %w", err)
+	}
+	computedHash := hex.EncodeToString(hash.Sum(nil))
+
+	// Look for the matching entry in the checksums file
+	scanner := bufio.NewScanner(checksumsFile)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.Contains(line, assetName) {
+			// Format: <sha256hash>  <filename>
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				expectedHash := parts[0]
+				if !strings.EqualFold(computedHash, expectedHash) {
+					return fmt.Errorf(
+						"hash mismatch for %s: expected %s, computed %s",
+						assetName, expectedHash, computedHash,
+					)
+				}
+				return nil
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("error reading checksums file: %w", err)
+	}
+
+	return fmt.Errorf("no checksum entry found for %s in checksums file", assetName)
 }
 
 func FetchLatestRelease(ctx context.Context, client HttpClient, url string) (*release, error) {
