@@ -5,6 +5,8 @@ package ghupdate
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -146,6 +148,13 @@ func (p *updater) update() (updated bool, err error) {
 		return false, err
 	}
 
+	// verify downloaded asset against checksums.txt
+	checksumsAssetName := "beszel_" + latest.Tag + "_checksums.txt"
+	checksumsURL := "https://github.com/" + p.config.Owner + "/" + p.config.Repo + "/releases/download/" + latest.Tag + "/" + checksumsAssetName
+	if err := verifyDownloadChecksum(p.config.Context, p.config.HttpClient, checksumsURL, assetPath, asset.Name); err != nil {
+		return false, err
+	}
+
 	ColorPrintf(ColorYellow, "Extracting %s...", asset.Name)
 
 	extractDir := filepath.Join(releaseDir, "extracted_"+asset.Name)
@@ -254,6 +263,68 @@ func FetchLatestRelease(ctx context.Context, client HttpClient, url string) (*re
 	}
 
 	return result, nil
+}
+
+// verifyDownloadChecksum fetches the release checksums.txt and verifies the downloaded
+// asset against its expected SHA256 checksum. This prevents silent binary corruption
+// or tampered-in-transit updates.
+func verifyDownloadChecksum(
+	ctx context.Context,
+	client HttpClient,
+	checksumsURL,
+	assetPath,
+	assetName string,
+) error {
+	req, err := http.NewRequestWithContext(ctx, "GET", checksumsURL, nil)
+	if err != nil {
+		return fmt.Errorf("failed to create checksums request: %w", err)
+	}
+	res, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to fetch checksums: %w", err)
+	}
+	defer res.Body.Close()
+
+	if res.StatusCode >= 400 {
+		return fmt.Errorf("(%d) failed to fetch checksums.txt for %s", res.StatusCode, assetName)
+	}
+
+	checksumsBytes, err := io.ReadAll(res.Body)
+	if err != nil {
+		return fmt.Errorf("failed to read checksums response: %w", err)
+	}
+
+	// hash the downloaded asset
+	f, err := os.Open(assetPath)
+	if err != nil {
+		return fmt.Errorf("failed to open downloaded asset for checksum: %w", err)
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return fmt.Errorf("failed to hash downloaded asset: %w", err)
+	}
+	got := hex.EncodeToString(h.Sum(nil))
+
+	// find matching entry in checksums.txt
+	lines := strings.Split(string(checksumsBytes), "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 2 && fields[1] == assetName {
+			want := strings.ToLower(fields[0])
+			if got != want {
+				return fmt.Errorf("checksum mismatch for %s: got %s, want %s", assetName, got, want)
+			}
+			return nil
+		}
+	}
+
+	return fmt.Errorf("no checksum entry found for %s in release checksums.txt", assetName)
 }
 
 func downloadFile(
